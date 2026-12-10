@@ -1,0 +1,79 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas: #F7F7FA;
+  --color-surface: #FFFFFF;
+  --color-ink: #141519;
+  --color-muted: #646874;
+  --color-hairline: #E6E8EF;
+
+  --color-lime: #B8F57B;
+  --color-lime-hover: #A6EE62;
+  --color-lime-soft: #EFFCE1;
+
+  --color-lavender: #C7B8FF;
+  --color-lavender-soft: #F3F0FF;
+  --color-peach: #FFD29D;
+  --color-peach-soft: #FFF5E9;
+  --color-sky: #B5DCFF;
+  --color-sky-soft: #EEF7FF;
+  --color-pink: #FBB6D0;
+  --color-pink-soft: #FFF0F6;
+  --color-sun: #FCE27A;
+  --color-sun-soft: #FEF9E4;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button, a, input, select, textarea {
+    outline-color: #141519;
+  }
+
+  :focus-visible {
+    outline: 2px solid #141519;
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  body {
+    background: #FFFFFF !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only-sheet {
+    box-shadow: none !important;
+    border: 1px solid #E6E8EF !important;
+    margin: 0 !important;
+    max-width: 100% !important;
+  }
+}

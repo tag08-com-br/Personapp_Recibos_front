@@ -1,0 +1,6 @@
+{
+  "name": "Personapp Recibos de Saúde",
+  "description": "Organize atendimentos, pagamentos, recibos auxiliares e dados fiscais e contábeis em uma experiência guiada para profissionais de saúde autônomos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
