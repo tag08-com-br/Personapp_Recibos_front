@@ -11,12 +11,21 @@ import {
 } from 'lucide-react';
 import { useDemo, type GuidedReceiptPrefill } from '../domain/store';
 import {
+  findPessoaByNormalizedCpf,
+  isSameNormalizedCpf,
+  validateCpf,
+} from '../domain/cpf';
+import {
   formatBRL,
   formatDateBR,
   getConfirmacaoLabel,
   getMeioLabel,
   getParcelaSaldo,
 } from '../domain/engines';
+import {
+  getDefaultAdquirente,
+  validateParcelaForBeneficiario,
+} from '../domain/integrity';
 import type {
   Documento,
   EstadoConfirmacaoPagamento,
@@ -76,8 +85,20 @@ export function GuidedReceiptView({
   const [novoPagCpf, setNovoPagCpf] = useState('');
 
   // Step 2
+  const initialParcelaValid =
+    prefill?.parcelaId &&
+    prefill?.beneficiarioPessoaId &&
+    validateParcelaForBeneficiario(
+      state,
+      prefill.parcelaId,
+      prefill.beneficiarioPessoaId
+    ).ok;
+
   const [parcelaSelecionadaId, setParcelaSelecionadaId] = useState<string>(
-    prefill?.parcelaId ?? ''
+    initialParcelaValid && prefill?.parcelaId ? prefill.parcelaId : ''
+  );
+  const [planoSelecionadoId, setPlanoSelecionadoId] = useState<string | undefined>(
+    initialParcelaValid ? prefill?.planoId : undefined
   );
   const [descricaoServico, setDescricaoServico] = useState<string>(
     prefill?.descricaoServico ??
@@ -103,33 +124,58 @@ export function GuidedReceiptView({
   >('confirmado_por_evidencia');
   const [evidenciaRef, setEvidenciaRef] = useState<string>('');
   const [adquirenteId, setAdquirenteId] = useState<string>(
-    state.adquirentes[0]?.id ?? 'adq_stone'
+    getDefaultAdquirente(state.adquirentes)?.id ?? ''
   );
   const [bandeira, setBandeira] = useState<string>('Visa');
   const [parcelasCartao, setParcelasCartao] = useState<number>(1);
   const [antecipado, setAntecipado] = useState<boolean>(false);
 
-  // Result
+  // Result & feedback
   const [documentoCriado, setDocumentoCriado] = useState<Documento | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!state.adquirentes.some((a) => a.id === adquirenteId)) {
+      setAdquirenteId(getDefaultAdquirente(state.adquirentes)?.id ?? '');
+    }
+  }, [state.adquirentes, adquirenteId]);
 
   useEffect(() => {
     if (!prefill) return;
+    const targetBenId = prefill.beneficiarioPessoaId ?? beneficiarioId;
     if (prefill.beneficiarioPessoaId) {
       setModoBeneficiario('existente');
       setBeneficiarioId(prefill.beneficiarioPessoaId);
     }
     if (prefill.pagadorPessoaId) {
-      const same = prefill.pagadorPessoaId === prefill.beneficiarioPessoaId;
+      const same = prefill.pagadorPessoaId === targetBenId;
       setPagadorIgual(same);
       if (!same) {
         setModoPagador('existente');
         setPagadorId(prefill.pagadorPessoaId);
       }
     }
-    if (prefill.parcelaId) setParcelaSelecionadaId(prefill.parcelaId);
+    if (prefill.parcelaId) {
+      const check = validateParcelaForBeneficiario(
+        state,
+        prefill.parcelaId,
+        targetBenId
+      );
+      if (check.ok) {
+        setParcelaSelecionadaId(prefill.parcelaId);
+        setPlanoSelecionadoId(check.cobranca.planoId ?? prefill.planoId);
+      } else {
+        setParcelaSelecionadaId('');
+        setPlanoSelecionadoId(undefined);
+      }
+    } else {
+      setParcelaSelecionadaId('');
+      setPlanoSelecionadoId(undefined);
+    }
     if (prefill.descricaoServico) setDescricaoServico(prefill.descricaoServico);
     if (prefill.valorBruto) setValorBrutoStr(String(prefill.valorBruto));
     if (prefill.dataPrestacao) setDataPrestacao(prefill.dataPrestacao);
+    setSubmitError(null);
     setDocumentoCriado(null);
     setStep(1);
   }, [prefill]);
@@ -151,6 +197,28 @@ export function GuidedReceiptView({
       })
       .filter((item) => !item.saldo.quitada);
   }, [modoBeneficiario, beneficiarioId, state]);
+
+  // Garante descarte automático de parcela incompatível em qualquer transição de beneficiário/etapa (AUD-A02)
+  useEffect(() => {
+    if (!parcelaSelecionadaId) return;
+    const stillValid =
+      modoBeneficiario === 'existente' &&
+      parcelasAbertasBeneficiario.some(
+        (item) => item.parcela.id === parcelaSelecionadaId
+      );
+    if (!stillValid) {
+      setParcelaSelecionadaId('');
+      setPlanoSelecionadoId(undefined);
+    }
+  }, [modoBeneficiario, parcelasAbertasBeneficiario, parcelaSelecionadaId]);
+
+  const parcelaSelecionadaInfo = useMemo(
+    () =>
+      parcelasAbertasBeneficiario.find(
+        (item) => item.parcela.id === parcelaSelecionadaId
+      ) ?? null,
+    [parcelasAbertasBeneficiario, parcelaSelecionadaId]
+  );
 
   const handleChangeMeio = (novoMeio: MeioPagamento) => {
     setMeioPagamento(novoMeio);
@@ -194,21 +262,75 @@ export function GuidedReceiptView({
     return { pct, valorTaxa, valorAntec, liquidoEstimado };
   }, [isCartao, adquirenteAtual, meioPagamento, parcelasCartao, valorBrutoNum, antecipado]);
 
+  // Validação de CPF e detecção de duplicidade (AUD-A03)
+  const novoBenDuplicado = useMemo(
+    () =>
+      modoBeneficiario === 'novo'
+        ? findPessoaByNormalizedCpf(state.pessoas, state.conta.id, novoBenCpf)
+        : undefined,
+    [modoBeneficiario, state.pessoas, state.conta.id, novoBenCpf]
+  );
+
+  const novoBenCpfCheck = useMemo(
+    () =>
+      modoBeneficiario === 'novo' && novoBenCpf.trim().length > 0
+        ? validateCpf(novoBenCpf, { allowKnownDemoSynthetic: false })
+        : null,
+    [modoBeneficiario, novoBenCpf]
+  );
+
+  const novoPagDuplicado = useMemo(
+    () =>
+      !pagadorIgual && modoPagador === 'novo'
+        ? findPessoaByNormalizedCpf(state.pessoas, state.conta.id, novoPagCpf)
+        : undefined,
+    [pagadorIgual, modoPagador, state.pessoas, state.conta.id, novoPagCpf]
+  );
+
+  const novoPagCpfCheck = useMemo(
+    () =>
+      !pagadorIgual && modoPagador === 'novo' && novoPagCpf.trim().length > 0
+        ? validateCpf(novoPagCpf, { allowKnownDemoSynthetic: false })
+        : null,
+    [pagadorIgual, modoPagador, novoPagCpf]
+  );
+
+  const novoPagIgualNovoBen =
+    !pagadorIgual &&
+    modoBeneficiario === 'novo' &&
+    modoPagador === 'novo' &&
+    isSameNormalizedCpf(novoBenCpf, novoPagCpf);
+
   const step1Valid =
     (modoBeneficiario === 'existente'
       ? Boolean(beneficiarioId)
-      : novoBenNome.trim().length >= 3 && novoBenCpf.trim().length >= 11) &&
+      : novoBenNome.trim().length >= 3 &&
+        !novoBenDuplicado &&
+        Boolean(novoBenCpfCheck?.valid)) &&
     (pagadorIgual ||
       (modoPagador === 'existente'
         ? Boolean(pagadorId)
-        : novoPagNome.trim().length >= 3 && novoPagCpf.trim().length >= 11));
+        : novoPagNome.trim().length >= 3 &&
+          !novoPagDuplicado &&
+          !novoPagIgualNovoBen &&
+          Boolean(novoPagCpfCheck?.valid)));
 
   const step2Valid = descricaoServico.trim().length >= 3 && Boolean(dataPrestacao);
 
   const bloqueioNaoPago =
     !pagamentoJaConfirmado && state.emissor.elegivelReceitaSaude;
+
+  const valorExcedeParcela = Boolean(
+    parcelaSelecionadaInfo &&
+      valorBrutoNum > parcelaSelecionadaInfo.saldo.saldoRestante + 0.001
+  );
+
   const step3Valid =
-    pagamentoJaConfirmado && valorBrutoNum > 0 && Boolean(dataPagamento);
+    pagamentoJaConfirmado &&
+    valorBrutoNum > 0 &&
+    Boolean(dataPagamento) &&
+    !valorExcedeParcela &&
+    (!isCartao || Boolean(adquirenteAtual));
 
   const selectedBeneficiarioObj =
     modoBeneficiario === 'existente'
@@ -222,7 +344,7 @@ export function GuidedReceiptView({
       : { nome: novoPagNome || 'Novo pagador', cpf: novoPagCpf || '—' };
 
   const handleConfirmarPreparo = () => {
-    const doc = criarReciboGuiado({
+    const result = criarReciboGuiado({
       beneficiarioExistenteId:
         modoBeneficiario === 'existente' ? beneficiarioId : undefined,
       novoBeneficiario:
@@ -236,8 +358,14 @@ export function GuidedReceiptView({
         !pagadorIgual && modoPagador === 'novo'
           ? { nome: novoPagNome, cpf: novoPagCpf }
           : undefined,
-      parcelaExistenteId: parcelaSelecionadaId || undefined,
-      planoId: prefill?.planoId,
+      parcelaExistenteId:
+        modoBeneficiario === 'existente' && parcelaSelecionadaInfo
+          ? parcelaSelecionadaInfo.parcela.id
+          : undefined,
+      planoId:
+        modoBeneficiario === 'existente' && parcelaSelecionadaInfo
+          ? parcelaSelecionadaInfo.cobranca.planoId ?? planoSelecionadoId
+          : undefined,
       descricaoServico: descricaoServico.trim(),
       dataPrestacao,
       duracaoMinutos: duracaoMinutos ? Number(duracaoMinutos) : undefined,
@@ -246,19 +374,28 @@ export function GuidedReceiptView({
       meioPagamento,
       nivelConfirmacao,
       evidenciaRef: evidenciaRef.trim() || undefined,
-      adquirenteId: isCartao ? adquirenteId : undefined,
+      adquirenteId: isCartao ? adquirenteAtual?.id : undefined,
       bandeira: isCartao ? bandeira : undefined,
       parcelasCartao: meioPagamento === 'cartao_credito' ? parcelasCartao : undefined,
       antecipado: meioPagamento === 'cartao_credito' ? antecipado : undefined,
     });
-    setDocumentoCriado(doc);
+
+    if (!result.ok) {
+      setSubmitError(result.message);
+      return;
+    }
+
+    setSubmitError(null);
+    setDocumentoCriado(result.data);
     onClearPrefill?.();
   };
 
   const resetWizard = () => {
     setDocumentoCriado(null);
+    setSubmitError(null);
     setStep(1);
     setParcelaSelecionadaId('');
+    setPlanoSelecionadoId(undefined);
     setEvidenciaRef('');
     setPagamentoJaConfirmado(true);
     onClearPrefill?.();
@@ -373,7 +510,10 @@ export function GuidedReceiptView({
                 <div className="mt-4 flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={() => setModoBeneficiario('existente')}
+                    onClick={() => {
+                      setModoBeneficiario('existente');
+                      setSubmitError(null);
+                    }}
                     className={`rounded-full px-4 py-2 text-xs font-semibold cursor-pointer ${
                       modoBeneficiario === 'existente'
                         ? 'bg-ink text-white'
@@ -384,7 +524,12 @@ export function GuidedReceiptView({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setModoBeneficiario('novo')}
+                    onClick={() => {
+                      setModoBeneficiario('novo');
+                      setParcelaSelecionadaId('');
+                      setPlanoSelecionadoId(undefined);
+                      setSubmitError(null);
+                    }}
                     className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold cursor-pointer ${
                       modoBeneficiario === 'novo'
                         ? 'bg-ink text-white'
@@ -407,6 +552,8 @@ export function GuidedReceiptView({
                         onChange={(e) => {
                           setBeneficiarioId(e.target.value);
                           setParcelaSelecionadaId('');
+                          setPlanoSelecionadoId(undefined);
+                          setSubmitError(null);
                         }}
                         className="mt-1.5 w-full rounded-2xl border border-hairline bg-canvas px-4 py-3 text-sm font-medium text-ink"
                       >
@@ -419,41 +566,75 @@ export function GuidedReceiptView({
                     </label>
                   </div>
                 ) : (
-                  <div className="mt-4 grid gap-3.5 sm:grid-cols-2">
-                    <label className="block sm:col-span-2">
-                      <span className="text-xs font-medium text-muted">
-                        Nome completo (beneficiário)
-                      </span>
-                      <input
-                        type="text"
-                        placeholder="Ex.: Sofia Almeida"
-                        value={novoBenNome}
-                        onChange={(e) => setNovoBenNome(e.target.value)}
-                        className="mt-1 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-ink"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="text-xs font-medium text-muted">CPF</span>
-                      <input
-                        type="text"
-                        placeholder="000.000.000-00"
-                        value={novoBenCpf}
-                        onChange={(e) => setNovoBenCpf(e.target.value)}
-                        className="mt-1 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 font-mono text-sm text-ink"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="text-xs font-medium text-muted">
-                        E-mail (opcional)
-                      </span>
-                      <input
-                        type="email"
-                        placeholder="nome@exemplo.demo"
-                        value={novoBenEmail}
-                        onChange={(e) => setNovoBenEmail(e.target.value)}
-                        className="mt-1 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-ink"
-                      />
-                    </label>
+                  <div className="mt-4 space-y-3">
+                    <div className="grid gap-3.5 sm:grid-cols-2">
+                      <label className="block sm:col-span-2">
+                        <span className="text-xs font-medium text-muted">
+                          Nome completo (beneficiário)
+                        </span>
+                        <input
+                          type="text"
+                          placeholder="Ex.: Sofia Almeida"
+                          value={novoBenNome}
+                          onChange={(e) => setNovoBenNome(e.target.value)}
+                          className="mt-1 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-ink"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="text-xs font-medium text-muted">CPF</span>
+                        <input
+                          type="text"
+                          placeholder="000.000.000-00"
+                          value={novoBenCpf}
+                          onChange={(e) => setNovoBenCpf(e.target.value)}
+                          className="mt-1 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 font-mono text-sm text-ink"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="text-xs font-medium text-muted">
+                          E-mail (opcional)
+                        </span>
+                        <input
+                          type="email"
+                          placeholder="nome@exemplo.demo"
+                          value={novoBenEmail}
+                          onChange={(e) => setNovoBenEmail(e.target.value)}
+                          className="mt-1 w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 text-sm text-ink"
+                        />
+                      </label>
+                    </div>
+
+                    {novoBenDuplicado && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-pink bg-pink-soft px-3.5 py-2.5 text-xs text-ink">
+                        <span>
+                          Este CPF já está cadastrado para{' '}
+                          <strong>{novoBenDuplicado.nome}</strong>. Reutilize o cadastro para
+                          evitar duplicidade.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setModoBeneficiario('existente');
+                            setBeneficiarioId(novoBenDuplicado.id);
+                            setParcelaSelecionadaId('');
+                            setPlanoSelecionadoId(undefined);
+                            setNovoBenNome('');
+                            setNovoBenCpf('');
+                          }}
+                          className="rounded-full bg-ink px-3 py-1 text-[11px] font-semibold text-white cursor-pointer"
+                        >
+                          Reutilizar cadastro existente
+                        </button>
+                      </div>
+                    )}
+
+                    {!novoBenDuplicado &&
+                      novoBenCpfCheck &&
+                      !novoBenCpfCheck.valid && (
+                        <p className="text-xs font-medium text-ink">
+                          {novoBenCpfCheck.error}
+                        </p>
+                      )}
                   </div>
                 )}
               </div>
@@ -533,21 +714,61 @@ export function GuidedReceiptView({
                         ))}
                       </select>
                     ) : (
-                      <div className="grid gap-3 sm:grid-cols-2">
-                        <input
-                          type="text"
-                          placeholder="Nome do pagador"
-                          value={novoPagNome}
-                          onChange={(e) => setNovoPagNome(e.target.value)}
-                          className="rounded-xl border border-hairline bg-surface px-3.5 py-2.5 text-sm text-ink"
-                        />
-                        <input
-                          type="text"
-                          placeholder="CPF do pagador"
-                          value={novoPagCpf}
-                          onChange={(e) => setNovoPagCpf(e.target.value)}
-                          className="rounded-xl border border-hairline bg-surface px-3.5 py-2.5 font-mono text-sm text-ink"
-                        />
+                      <div className="space-y-3">
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          <input
+                            type="text"
+                            placeholder="Nome do pagador"
+                            value={novoPagNome}
+                            onChange={(e) => setNovoPagNome(e.target.value)}
+                            className="rounded-xl border border-hairline bg-surface px-3.5 py-2.5 text-sm text-ink"
+                          />
+                          <input
+                            type="text"
+                            placeholder="CPF do pagador"
+                            value={novoPagCpf}
+                            onChange={(e) => setNovoPagCpf(e.target.value)}
+                            className="rounded-xl border border-hairline bg-surface px-3.5 py-2.5 font-mono text-sm text-ink"
+                          />
+                        </div>
+
+                        {novoPagDuplicado && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-pink bg-pink-soft px-3.5 py-2.5 text-xs text-ink">
+                            <span>
+                              Este CPF já está cadastrado para{' '}
+                              <strong>{novoPagDuplicado.nome}</strong>. Reutilize o cadastro para
+                              evitar duplicidade.
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setModoPagador('existente');
+                                setPagadorId(novoPagDuplicado.id);
+                                setNovoPagNome('');
+                                setNovoPagCpf('');
+                              }}
+                              className="rounded-full bg-ink px-3 py-1 text-[11px] font-semibold text-white cursor-pointer"
+                            >
+                              Reutilizar pagador existente
+                            </button>
+                          </div>
+                        )}
+
+                        {novoPagIgualNovoBen && (
+                          <p className="text-xs font-medium text-ink">
+                            O CPF informado para o pagador é igual ao do novo beneficiário. Se for a
+                            mesma pessoa, selecione &ldquo;Sim, o próprio paciente pagou&rdquo;.
+                          </p>
+                        )}
+
+                        {!novoPagDuplicado &&
+                          !novoPagIgualNovoBen &&
+                          novoPagCpfCheck &&
+                          !novoPagCpfCheck.valid && (
+                            <p className="text-xs font-medium text-ink">
+                              {novoPagCpfCheck.error}
+                            </p>
+                          )}
                       </div>
                     )}
                   </div>
@@ -585,7 +806,10 @@ export function GuidedReceiptView({
                         type="radio"
                         name="parcelaLink"
                         checked={parcelaSelecionadaId === ''}
-                        onChange={() => setParcelaSelecionadaId('')}
+                        onChange={() => {
+                          setParcelaSelecionadaId('');
+                          setPlanoSelecionadoId(undefined);
+                        }}
                         className="accent-ink"
                       />
                       <span className="font-semibold text-ink">
@@ -604,6 +828,7 @@ export function GuidedReceiptView({
                             checked={parcelaSelecionadaId === parcela.id}
                             onChange={() => {
                               setParcelaSelecionadaId(parcela.id);
+                              setPlanoSelecionadoId(cobranca.planoId);
                               setDescricaoServico(cobranca.descricao);
                               setValorBrutoStr(String(saldo.saldoRestante));
                             }}
@@ -771,15 +996,32 @@ export function GuidedReceiptView({
                     <label className="block">
                       <span className="text-xs font-medium text-muted">
                         Valor bruto recebido (R$)
+                        {parcelaSelecionadaInfo
+                          ? ` · Saldo da parcela: ${formatBRL(parcelaSelecionadaInfo.saldo.saldoRestante)}`
+                          : ''}
                       </span>
                       <input
                         type="number"
                         step="0.01"
-                        min="1"
+                        min="0.01"
+                        max={
+                          parcelaSelecionadaInfo
+                            ? parcelaSelecionadaInfo.saldo.saldoRestante
+                            : undefined
+                        }
                         value={valorBrutoStr}
-                        onChange={(e) => setValorBrutoStr(e.target.value)}
+                        onChange={(e) => {
+                          setValorBrutoStr(e.target.value);
+                          setSubmitError(null);
+                        }}
                         className="mt-1.5 w-full rounded-xl border border-hairline bg-canvas px-4 py-2.5 font-mono text-sm font-bold text-ink tabular-nums"
                       />
+                      {valorExcedeParcela && parcelaSelecionadaInfo && (
+                        <span className="mt-1.5 block text-xs font-medium text-ink">
+                          O valor informado excede o saldo restante da parcela (
+                          {formatBRL(parcelaSelecionadaInfo.saldo.saldoRestante)}).
+                        </span>
+                      )}
                     </label>
                   </div>
 
@@ -835,11 +1077,15 @@ export function GuidedReceiptView({
                             onChange={(e) => setAdquirenteId(e.target.value)}
                             className="mt-1 w-full rounded-xl border border-hairline bg-surface px-3 py-2 text-xs font-medium text-ink"
                           >
-                            {state.adquirentes.map((a) => (
-                              <option key={a.id} value={a.id}>
-                                {a.nome}
-                              </option>
-                            ))}
+                            {state.adquirentes.length === 0 ? (
+                              <option value="">Nenhuma adquirente configurada</option>
+                            ) : (
+                              state.adquirentes.map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.nome}
+                                </option>
+                              ))
+                            )}
                           </select>
                         </label>
 
@@ -1028,6 +1274,13 @@ export function GuidedReceiptView({
                   contábil. Não realiza emissão oficial na Receita Federal.
                 </span>
               </div>
+
+              {submitError && (
+                <div className="flex items-start gap-2.5 rounded-2xl border border-pink bg-pink-soft px-4 py-3 text-xs text-ink">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{submitError}</span>
+                </div>
+              )}
             </div>
           )}
 

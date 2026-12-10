@@ -6,6 +6,7 @@ export interface ContaWorkspace {
   modoDemonstracao: true;
   dataReferencia: string; // YYYY-MM-DD
   periodoAtual: string; // YYYY-MM
+  ultimoSequencialAuxiliarPorAno?: Record<string, number>;
 }
 
 export interface Pessoa {

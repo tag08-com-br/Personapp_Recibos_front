@@ -1,6 +1,24 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { createInitialDemoState, DEMO_STORAGE_KEY } from './seed';
-import { getConfirmacaoPagamento, getParcelaSaldo } from './engines';
+import { findPessoaByNormalizedCpf } from './cpf';
+import { collectExistingEntityIds, defaultEntityIdGenerator } from './ids';
+import {
+  executeAtualizarEstadoSolicitacao,
+  executeCriarReciboGuiado,
+  executeCriarSolicitacaoLink,
+  executeRegistrarEventoConfirmacao,
+  executeRegistrarPagamentoEmParcela,
+  executeUpdatePerfilDemo,
+  type CriarReciboGuiadoInput,
+  type DomainResult,
+  type RegistrarPagamentoEmParcelaInput,
+  type UpdatePerfilDemoPatch,
+} from './integrity';
+import {
+  loadVersionedDemoState,
+  resetVersionedDemoState,
+  saveVersionedDemoState,
+  type StorageLoadStatus,
+} from './storage';
 import type {
   ColunasContabeisConfig,
   DadosDeclaradosPaciente,
@@ -11,8 +29,8 @@ import type {
   EstadoSessao,
   MeioPagamento,
   NaturezaEventoFinanceiro,
+  Pagamento,
   PerfilContabilVersionado,
-  Pessoa,
 } from './types';
 
 export interface GuidedReceiptPrefill {
@@ -35,6 +53,7 @@ interface ToastMessage {
 
 interface DemoContextValue {
   state: DemoState;
+  storageStatus: StorageLoadStatus;
   periodoSelecionado: string;
   setPeriodoSelecionado: (p: string) => void;
   toast: ToastMessage | null;
@@ -42,53 +61,15 @@ interface DemoContextValue {
   resetDemo: () => void;
 
   // Profile (multi-specialty demo switcher)
-  updatePerfilDemo: (patch: {
-    nome?: string;
-    tipoProfissional?: string;
-    conselho?: string;
-    numeroRegistro?: string;
-    ufRegistro?: string;
-    especialidade?: string;
-    codigoOcupacaoConfiguravel?: string;
-    cnpjCadastral?: string;
-    elegivelReceitaSaude?: boolean;
-  }) => void;
+  updatePerfilDemo: (patch: UpdatePerfilDemoPatch) => void;
 
   // Guided receipt & payments
-  criarReciboGuiado: (input: {
-    beneficiarioExistenteId?: string;
-    novoBeneficiario?: { nome: string; cpf: string; email?: string; telefone?: string };
-    pagadorIgualBeneficiario: boolean;
-    pagadorExistenteId?: string;
-    novoPagador?: { nome: string; cpf: string };
-    parcelaExistenteId?: string;
-    planoId?: string;
-    descricaoServico: string;
-    dataPrestacao: string;
-    duracaoMinutos?: number;
-    dataPagamento: string;
-    valorBruto: number;
-    meioPagamento: MeioPagamento;
-    nivelConfirmacao: Exclude<EstadoConfirmacaoPagamento, 'nao_confirmado'>;
-    evidenciaRef?: string;
-    adquirenteId?: string;
-    bandeira?: string;
-    parcelasCartao?: number;
-    antecipado?: boolean;
-  }) => Documento;
+  criarReciboGuiado: (input: CriarReciboGuiadoInput) => DomainResult<Documento>;
 
   // Confirmar pagamento / alocar em parcela (Cenários 1, 3, 4)
-  registrarPagamentoEmParcela: (input: {
-    parcelaId: string;
-    pagadorPessoaId: string;
-    valorBruto: number;
-    dataEfetiva: string;
-    meioPagamento: MeioPagamento;
-    nivelConfirmacao: Exclude<EstadoConfirmacaoPagamento, 'nao_confirmado'>;
-    evidenciaRef?: string;
-    adquirenteId?: string;
-    bandeira?: string;
-  }) => void;
+  registrarPagamentoEmParcela: (
+    input: RegistrarPagamentoEmParcelaInput
+  ) => DomainResult<Pagamento>;
 
   // Evoluir ou revogar confirmação via EventoConfirmacaoPagamento (bi-temporal)
   registrarEventoConfirmacao: (input: {
@@ -161,36 +142,34 @@ interface DemoContextValue {
 
 const DemoContext = createContext<DemoContextValue | null>(null);
 
-function loadPersistedState(): DemoState {
-  try {
-    const raw = window.localStorage.getItem(DEMO_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as DemoState;
-      if (parsed && parsed.conta && Array.isArray(parsed.pessoas)) {
-        return parsed;
-      }
-    }
-  } catch {
-    // Fallback to clean synthetic state
-  }
-  return createInitialDemoState();
-}
-
 export function DemoProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<DemoState>(() => loadPersistedState());
+  const [initialLoad] = useState(() => loadVersionedDemoState());
+  const [state, setState] = useState<DemoState>(initialLoad.state);
+  const [storageStatus, setStorageStatus] = useState<StorageLoadStatus>(
+    initialLoad.status
+  );
+  const [canPersist, setCanPersist] = useState<boolean>(initialLoad.canPersist);
   const [periodoSelecionado, setPeriodoSelecionado] = useState<string>('2026-12');
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore storage quota errors in sandbox
+    if (!canPersist) return;
+    saveVersionedDemoState(state);
+  }, [state, canPersist]);
+
+  useEffect(() => {
+    if (
+      (initialLoad.status === 'corrupted' ||
+        initialLoad.status === 'unknown_version') &&
+      initialLoad.message
+    ) {
+      const id = defaultEntityIdGenerator.next('toast');
+      setToast({ id, text: initialLoad.message, tone: 'warning' });
     }
-  }, [state]);
+  }, [initialLoad]);
 
   const notify = (text: string, tone: ToastMessage['tone'] = 'neutral') => {
-    const id = `t_${Date.now()}`;
+    const id = defaultEntityIdGenerator.next('toast');
     setToast({ id, text, tone });
     window.setTimeout(() => {
       setToast((prev) => (prev?.id === id ? null : prev));
@@ -198,415 +177,52 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
   };
 
   const resetDemo = () => {
-    const fresh = createInitialDemoState();
+    const fresh = resetVersionedDemoState();
     setState(fresh);
+    setStorageStatus('loaded');
+    setCanPersist(true);
     setPeriodoSelecionado('2026-12');
     notify('Dados sintéticos da demonstração restaurados ao estado inicial.', 'neutral');
   };
 
   const updatePerfilDemo: DemoContextValue['updatePerfilDemo'] = (patch) => {
-    setState((prev) => ({
-      ...prev,
-      pessoas: prev.pessoas.map((p) =>
-        p.id === prev.executante.pessoaId
-          ? {
-              ...p,
-              nome: patch.nome ?? p.nome,
-              cnpjCadastral:
-                patch.cnpjCadastral !== undefined
-                  ? patch.cnpjCadastral
-                  : p.cnpjCadastral,
-            }
-          : p
-      ),
-      executante: {
-        ...prev.executante,
-        tipoProfissional: patch.tipoProfissional ?? prev.executante.tipoProfissional,
-        conselho: patch.conselho ?? prev.executante.conselho,
-        numeroRegistro: patch.numeroRegistro ?? prev.executante.numeroRegistro,
-        ufRegistro: patch.ufRegistro ?? prev.executante.ufRegistro,
-        especialidade: patch.especialidade ?? prev.executante.especialidade,
-        codigoOcupacaoConfiguravel:
-          patch.codigoOcupacaoConfiguravel ??
-          prev.executante.codigoOcupacaoConfiguravel,
-      },
-      emissor: {
-        ...prev.emissor,
-        elegivelReceitaSaude:
-          patch.elegivelReceitaSaude !== undefined
-            ? patch.elegivelReceitaSaude
-            : prev.emissor.elegivelReceitaSaude,
-      },
-    }));
+    setState((prev) => executeUpdatePerfilDemo(prev, patch));
     notify('Perfil demonstrativo atualizado (natureza jurídica PF preservada).', 'success');
   };
 
   const criarReciboGuiado: DemoContextValue['criarReciboGuiado'] = (input) => {
-    const nowIso = new Date().toISOString();
-    const uid = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-
-    let nextPessoas = [...state.pessoas];
-    let beneficiarioId = input.beneficiarioExistenteId;
-    if (!beneficiarioId && input.novoBeneficiario) {
-      const nova: Pessoa = {
-        id: `pes_${uid}_ben`,
-        contaId: state.conta.id,
-        nome: input.novoBeneficiario.nome.trim(),
-        cpf: input.novoBeneficiario.cpf.trim(),
-        email: input.novoBeneficiario.email?.trim() || undefined,
-        telefone: input.novoBeneficiario.telefone?.trim() || undefined,
-        confirmadoEm: input.dataPagamento,
-      };
-      nextPessoas.push(nova);
-      beneficiarioId = nova.id;
+    const result = executeCriarReciboGuiado(state, input);
+    if (!result.ok) {
+      notify(result.message, 'warning');
+      return result;
     }
 
-    let pagadorId = input.pagadorIgualBeneficiario
-      ? beneficiarioId!
-      : input.pagadorExistenteId;
-    if (!input.pagadorIgualBeneficiario && !pagadorId && input.novoPagador) {
-      const novoPag: Pessoa = {
-        id: `pes_${uid}_pag`,
-        contaId: state.conta.id,
-        nome: input.novoPagador.nome.trim(),
-        cpf: input.novoPagador.cpf.trim(),
-        confirmadoEm: input.dataPagamento,
-      };
-      nextPessoas.push(novoPag);
-      pagadorId = novoPag.id;
-    }
-
-    let nextCobrancas = [...state.cobrancas];
-    let nextParcelas = [...state.parcelas];
-    let parcelaId = input.parcelaExistenteId;
-
-    if (!parcelaId) {
-      const cobId = `cob_${uid}`;
-      parcelaId = `par_${uid}`;
-      nextCobrancas.push({
-        id: cobId,
-        contaId: state.conta.id,
-        planoId: input.planoId,
-        prestadorEmissorId: state.emissor.id,
-        beneficiarioPessoaId: beneficiarioId!,
-        pagadorPrevistoPessoaId: pagadorId!,
-        descricao: input.descricaoServico,
-        valorContratado: input.valorBruto,
-        criadaEm: input.dataPrestacao,
-      });
-      nextParcelas.push({
-        id: parcelaId,
-        cobrancaId: cobId,
-        numero: 1,
-        totalParcelas: 1,
-        vencimento: input.dataPagamento,
-        valorPrevisto: input.valorBruto,
-      });
-    }
-
-    const pagamentoId = `pag_${uid}`;
-    const novoPagamento = {
-      id: pagamentoId,
-      contaId: state.conta.id,
-      pagadorPessoaId: pagadorId!,
-      dataEfetiva: input.dataPagamento,
-      valorBruto: input.valorBruto,
-      meioPagamento: input.meioPagamento,
-      adquirenteId: input.adquirenteId,
-      bandeira: input.bandeira,
-      parcelasCartao: input.parcelasCartao,
-      identificadorTransacao: input.evidenciaRef || undefined,
-    };
-
-    const novoEvConf = {
-      id: `evc_${uid}`,
-      pagamentoId,
-      sequenciaEvento: 1,
-      estadoAnterior: 'nao_confirmado' as const,
-      novoEstado: input.nivelConfirmacao,
-      dataEfetivaConfirmacao: input.dataPagamento,
-      registradoEm: nowIso,
-      usuarioResponsavel:
-        state.pessoas.find((p) => p.id === state.executante.pessoaId)?.nome ??
-        'Profissional',
-      origemConfirmacao:
-        input.meioPagamento === 'dinheiro'
-          ? 'Declaração do profissional no fluxo guiado'
-          : input.meioPagamento === 'cartao_credito' ||
-              input.meioPagamento === 'cartao_debito'
-            ? 'Captura eletrônica informada no fluxo guiado'
-            : 'Evidência informada no fluxo guiado',
-      evidenciaRef: input.evidenciaRef || undefined,
-    };
-
-    const novaAlocacao = {
-      id: `alo_${uid}`,
-      pagamentoId,
-      parcelaId,
-      valorAlocado: input.valorBruto,
-      dataAlocacao: input.dataPagamento,
-      estadoAlocacao: 'ativa' as const,
-    };
-
-    const adq = state.adquirentes.find((a) => a.id === input.adquirenteId);
-    const nextEventosFin = [...state.eventosFinanceiros];
-    const liqId = `liq_${uid}`;
-    let novaLiq;
-
-    if (input.meioPagamento === 'dinheiro') {
-      novaLiq = {
-        id: liqId,
-        pagamentoId,
-        dataPrevista: input.dataPagamento,
-        valorPrevisto: input.valorBruto,
-        estadoLiquidacao: 'nao_aplicavel' as const,
-        estadoConciliacao: 'nao_exigivel' as const,
-      };
-    } else if (
-      input.meioPagamento === 'pix' ||
-      input.meioPagamento === 'transferencia'
-    ) {
-      novaLiq = {
-        id: liqId,
-        pagamentoId,
-        dataPrevista: input.dataPagamento,
-        dataEfetiva: input.dataPagamento,
-        valorPrevisto: input.valorBruto,
-        valorEfetivamenteLiquidado: input.valorBruto,
-        estadoLiquidacao: 'liquidado_confirmado' as const,
-        estadoConciliacao: 'conciliado' as const,
-        evidenciaRef: input.evidenciaRef || undefined,
-      };
-    } else {
-      const pctTaxa = adq
-        ? input.meioPagamento === 'cartao_debito'
-          ? adq.taxaDebitoPct
-          : (input.parcelasCartao ?? 1) > 1
-            ? adq.taxaCreditoParceladoPct
-            : adq.taxaCreditoAvistaPct
-        : 3.49;
-      const valorTaxa = Number(((input.valorBruto * pctTaxa) / 100).toFixed(2));
-      const valorAntec =
-        input.antecipado && adq
-          ? Number(
-              ((input.valorBruto * adq.taxaAntecipacaoMensalPct) / 100).toFixed(2)
-            )
-          : 0;
-      const liquidoPrevisto = Number(
-        (input.valorBruto - valorTaxa - valorAntec).toFixed(2)
-      );
-
-      const baseDate = new Date(`${input.dataPagamento}T12:00:00`);
-      const dias =
-        input.antecipado
-          ? 2
-          : input.meioPagamento === 'cartao_debito'
-            ? adq?.prazoDebitoDias ?? 1
-            : adq?.prazoCreditoDias ?? 30;
-      baseDate.setDate(baseDate.getDate() + dias);
-      const dataPrevista = baseDate.toISOString().slice(0, 10);
-
-      nextEventosFin.push({
-        id: `evf_${uid}_tx`,
-        pagamentoId,
-        liquidacaoId: liqId,
-        natureza: 'taxa_adquirencia',
-        direcao: 'debito',
-        valor: valorTaxa,
-        dataEfetiva: dataPrevista,
-        estado: 'estimado',
-        referencia: `${adq?.nome ?? 'Adquirente'} (${pctTaxa.toFixed(2)}% estimado)`,
-        origem: 'Tabela comercial configurada',
-        conciliado: false,
-      });
-
-      if (valorAntec > 0) {
-        nextEventosFin.push({
-          id: `evf_${uid}_ant`,
-          pagamentoId,
-          liquidacaoId: liqId,
-          natureza: 'custo_antecipacao',
-          direcao: 'debito',
-          valor: valorAntec,
-          dataEfetiva: dataPrevista,
-          estado: 'estimado',
-          referencia: `Antecipação estimada (${adq?.taxaAntecipacaoMensalPct}%)`,
-          origem: 'Tabela comercial configurada',
-          conciliado: false,
-        });
-      }
-
-      novaLiq = {
-        id: liqId,
-        pagamentoId,
-        dataPrevista,
-        valorPrevisto: liquidoPrevisto,
-        estadoLiquidacao: 'liquidacao_futura_programada' as const,
-        estadoConciliacao: 'pendente' as const,
-      };
-    }
-
-    const nextSeq = state.documentos.length + 40;
-    const novoDocumento: Documento = {
-      id: `doc_${uid}`,
-      contaId: state.conta.id,
-      numeroAuxiliar: `AUX-2026-00${nextSeq}`,
-      tipo: 'recibo_auxiliar',
-      estadoDocumento: 'auxiliar_preparado',
-      prestadorEmissorId: state.emissor.id,
-      profissionalExecutanteId: state.executante.id,
-      vinculoAtuacaoId: state.vinculoAtuacao.id,
-      beneficiarioPessoaId: beneficiarioId!,
-      pagadorPessoaId: pagadorId!,
-      pagamentoId,
-      planoId: input.planoId,
-      sessaoIds: [],
-      descricaoServico: input.descricaoServico,
-      dataPrestacao: input.dataPrestacao,
-      dataPagamento: input.dataPagamento,
-      valorBruto: input.valorBruto,
-      meioPagamento: input.meioPagamento,
-      criadoEm: nowIso,
-    };
-
-    setState((prev) => ({
-      ...prev,
-      pessoas: nextPessoas,
-      cobrancas: nextCobrancas,
-      parcelas: nextParcelas,
-      pagamentos: [novoPagamento, ...prev.pagamentos],
-      eventosConfirmacao: [...prev.eventosConfirmacao, novoEvConf],
-      alocacoes: [...prev.alocacoes, novaAlocacao],
-      liquidacoes: [...prev.liquidacoes, novaLiq],
-      eventosFinanceiros: nextEventosFin,
-      documentos: [novoDocumento, ...prev.documentos],
-    }));
-
+    setState(result.nextState);
     notify(
-      `Recibo auxiliar ${novoDocumento.numeroAuxiliar} preparado e vinculado ao pagamento.`,
+      `Recibo auxiliar ${result.data.numeroAuxiliar} preparado e vinculado ao pagamento.`,
       'success'
     );
-    return novoDocumento;
+    return result;
   };
 
   const registrarPagamentoEmParcela: DemoContextValue['registrarPagamentoEmParcela'] =
     (input) => {
-      const parcela = state.parcelas.find((p) => p.id === input.parcelaId);
-      if (!parcela) return;
-      const saldoInfo = getParcelaSaldo(state, parcela);
-      if (input.valorBruto <= 0 || input.valorBruto > saldoInfo.saldoRestante + 0.001) {
-        notify(
-          `Valor deve ser maior que R$ 0,00 e não exceder o saldo restante da parcela (R$ ${saldoInfo.saldoRestante.toFixed(2)}).`,
-          'warning'
-        );
-        return;
+      const result = executeRegistrarPagamentoEmParcela(state, input);
+      if (!result.ok) {
+        notify(result.message, 'warning');
+        return result;
       }
 
-      const uid = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
-      const nowIso = new Date().toISOString();
-      const pagamentoId = `pag_${uid}`;
-
-      const novoPag = {
-        id: pagamentoId,
-        contaId: state.conta.id,
-        pagadorPessoaId: input.pagadorPessoaId,
-        dataEfetiva: input.dataEfetiva,
-        valorBruto: input.valorBruto,
-        meioPagamento: input.meioPagamento,
-        adquirenteId: input.adquirenteId,
-        bandeira: input.bandeira,
-        identificadorTransacao: input.evidenciaRef || undefined,
-      };
-
-      const novoEvConf = {
-        id: `evc_${uid}`,
-        pagamentoId,
-        sequenciaEvento: 1,
-        estadoAnterior: 'nao_confirmado' as const,
-        novoEstado: input.nivelConfirmacao,
-        dataEfetivaConfirmacao: input.dataEfetiva,
-        registradoEm: nowIso,
-        usuarioResponsavel: 'Dra. Clara Nogueira',
-        origemConfirmacao:
-          input.meioPagamento === 'dinheiro'
-            ? 'Declaração registrada na parcela'
-            : 'Confirmação registrada na parcela',
-        evidenciaRef: input.evidenciaRef || undefined,
-      };
-
-      const novaAloc = {
-        id: `alo_${uid}`,
-        pagamentoId,
-        parcelaId: input.parcelaId,
-        valorAlocado: input.valorBruto,
-        dataAlocacao: input.dataEfetiva,
-        estadoAlocacao: 'ativa' as const,
-      };
-
-      const liqId = `liq_${uid}`;
-      const novaLiq =
-        input.meioPagamento === 'dinheiro'
-          ? {
-              id: liqId,
-              pagamentoId,
-              dataPrevista: input.dataEfetiva,
-              valorPrevisto: input.valorBruto,
-              estadoLiquidacao: 'nao_aplicavel' as const,
-              estadoConciliacao: 'nao_exigivel' as const,
-            }
-          : input.meioPagamento === 'cartao_credito'
-            ? {
-                id: liqId,
-                pagamentoId,
-                dataPrevista: '2027-01-10',
-                valorPrevisto: Number((input.valorBruto * 0.9651).toFixed(2)),
-                estadoLiquidacao: 'liquidacao_futura_programada' as const,
-                estadoConciliacao: 'pendente' as const,
-              }
-            : {
-                id: liqId,
-                pagamentoId,
-                dataPrevista: input.dataEfetiva,
-                dataEfetiva: input.dataEfetiva,
-                valorPrevisto: input.valorBruto,
-                valorEfetivamenteLiquidado: input.valorBruto,
-                estadoLiquidacao: 'liquidado_confirmado' as const,
-                estadoConciliacao: 'conciliado' as const,
-                evidenciaRef: input.evidenciaRef || undefined,
-              };
-
-      setState((prev) => ({
-        ...prev,
-        pagamentos: [novoPag, ...prev.pagamentos],
-        eventosConfirmacao: [...prev.eventosConfirmacao, novoEvConf],
-        alocacoes: [...prev.alocacoes, novaAloc],
-        liquidacoes: [...prev.liquidacoes, novaLiq],
-      }));
+      setState(result.nextState);
       notify('Pagamento alocado à parcela com conservação de saldo.', 'success');
+      return result;
     };
 
   const registrarEventoConfirmacao: DemoContextValue['registrarEventoConfirmacao'] = (
     input
   ) => {
-    const atual = getConfirmacaoPagamento(state, input.pagamentoId);
-    const nextSeq = atual.historico.length + 1;
-    const novo = {
-      id: `evc_${Date.now().toString(36)}`,
-      pagamentoId: input.pagamentoId,
-      sequenciaEvento: nextSeq,
-      estadoAnterior: atual.estado,
-      novoEstado: input.novoEstado,
-      dataEfetivaConfirmacao: input.dataEfetivaConfirmacao,
-      registradoEm: new Date().toISOString(),
-      usuarioResponsavel: 'Dra. Clara Nogueira',
-      origemConfirmacao: input.origemConfirmacao,
-      evidenciaRef: input.evidenciaRef || undefined,
-      justificativaRetificacao: input.justificativaRetificacao || undefined,
-    };
-    setState((prev) => ({
-      ...prev,
-      eventosConfirmacao: [...prev.eventosConfirmacao, novo],
-    }));
+    const { nextState } = executeRegistrarEventoConfirmacao(state, input);
+    setState(nextState);
     notify(
       'Novo evento de confirmação registrado no histórico imutável (valor bruto e data preservados).',
       'success'
@@ -632,8 +248,9 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
   const registrarEventoFinanceiro: DemoContextValue['registrarEventoFinanceiro'] = (
     input
   ) => {
+    const existingIds = collectExistingEntityIds(state);
     const novo = {
-      id: `evf_${Date.now().toString(36)}`,
+      id: defaultEntityIdGenerator.next('evf', existingIds),
       pagamentoId: input.pagamentoId,
       liquidacaoId: input.liquidacaoId,
       natureza: input.natureza,
@@ -672,10 +289,11 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
     (liquidacaoId, justificativa, valorAjuste) => {
       const liq = state.liquidacoes.find((l) => l.id === liquidacaoId);
       if (!liq) return;
+      const existingIds = collectExistingEntityIds(state);
       const extraEventos = [...state.eventosFinanceiros];
       if (valorAjuste && Math.abs(valorAjuste) > 0.001) {
         extraEventos.push({
-          id: `evf_aj_${Date.now().toString(36)}`,
+          id: defaultEntityIdGenerator.next('evf', existingIds),
           pagamentoId: liq.pagamentoId,
           liquidacaoId: liq.id,
           natureza: 'ajuste_financeiro',
@@ -720,32 +338,13 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
   const criarSolicitacaoLink: DemoContextValue['criarSolicitacaoLink'] = (
     beneficiarioPessoaId
   ) => {
-    const tokenSeguro = `prs_tok_${Math.random().toString(36).slice(2, 10)}_demo`;
-    const nowIso = new Date().toISOString();
-    const nova = {
-      id: `sol_${Date.now().toString(36)}`,
-      contaId: state.conta.id,
-      profissionalExecutanteId: state.executante.id,
-      beneficiarioPessoaId,
-      tokenSeguro,
-      criadaEm: nowIso,
-      expiraEm: '2026-12-17T23:59:00-03:00',
-      estadoSolicitacao: 'enviada' as const,
-      origemInformacao: 'Link individual gerado na demonstração (mesmo navegador)',
-      historicoRevisao: [
-        {
-          em: nowIso,
-          acao: 'Solicitação criada com token opaco (sem PII na URL)',
-          responsavel: 'Dra. Clara Nogueira',
-        },
-      ],
-    };
-    setState((prev) => ({
-      ...prev,
-      solicitacoes: [nova, ...prev.solicitacoes],
-    }));
+    const { solicitacao, nextState } = executeCriarSolicitacaoLink(
+      state,
+      beneficiarioPessoaId
+    );
+    setState(nextState);
     notify('Link individual com token opaco criado.', 'success');
-    return tokenSeguro;
+    return solicitacao.tokenSeguro;
   };
 
   const submeterDeclaracaoPaciente: DemoContextValue['submeterDeclaracaoPaciente'] = (
@@ -786,33 +385,9 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
     novoEstado,
     nota
   ) => {
-    const nowIso = new Date().toISOString();
-    setState((prev) => ({
-      ...prev,
-      solicitacoes: prev.solicitacoes.map((s) =>
-        s.id === solicitacaoId
-          ? {
-              ...s,
-              estadoSolicitacao: novoEstado,
-              revogadaEm: novoEstado === 'revogada' ? nowIso : s.revogadaEm,
-              historicoRevisao: [
-                ...s.historicoRevisao,
-                {
-                  em: nowIso,
-                  acao:
-                    novoEstado === 'dados_confirmados'
-                      ? 'Dados cadastrais revisados e confirmados (pagamento permanece independente)'
-                      : novoEstado === 'devolvida_ajuste'
-                        ? 'Solicitação devolvida para ajuste cadastral'
-                        : 'Link e token revogados pelo profissional',
-                  responsavel: 'Dra. Clara Nogueira',
-                  nota,
-                },
-              ],
-            }
-          : s
-      ),
-    }));
+    setState((prev) =>
+      executeAtualizarEstadoSolicitacao(prev, solicitacaoId, novoEstado, nota)
+    );
     notify('Estado da solicitação atualizado no histórico.', 'neutral');
   };
 
@@ -928,23 +503,30 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
     const nextEvConf = [...state.eventosConfirmacao];
     const nextAloc = [...state.alocacoes];
 
+    const existingIds = collectExistingEntityIds(state);
+    const nextId = (prefix: Parameters<typeof defaultEntityIdGenerator.next>[0]) => {
+      const id = defaultEntityIdGenerator.next(prefix, existingIds);
+      existingIds.add(id);
+      return id;
+    };
+
     // Importação cria registros pendentes (nao_confirmado) — NUNCA confirma pagamento nem gera recibo!
     for (const lin of validas) {
-      // Nunca mescla apenas por nome: busca por CPF exato na Conta!
-      let ben = nextPessoas.find((p) => p.cpf === lin.beneficiarioCpf);
+      // Nunca mescla apenas por nome: busca por CPF normalizado na Conta!
+      let ben = findPessoaByNormalizedCpf(nextPessoas, state.conta.id, lin.beneficiarioCpf);
       if (!ben) {
         ben = {
-          id: `pes_imp_${lin.id}_ben`,
+          id: nextId('pes'),
           contaId: state.conta.id,
           nome: lin.beneficiarioNome,
           cpf: lin.beneficiarioCpf,
         };
         nextPessoas.push(ben);
       }
-      let pagPessoa = nextPessoas.find((p) => p.cpf === lin.pagadorCpf);
+      let pagPessoa = findPessoaByNormalizedCpf(nextPessoas, state.conta.id, lin.pagadorCpf);
       if (!pagPessoa) {
         pagPessoa = {
-          id: `pes_imp_${lin.id}_pag`,
+          id: nextId('pes'),
           contaId: state.conta.id,
           nome: lin.pagadorNome,
           cpf: lin.pagadorCpf,
@@ -952,9 +534,9 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
         nextPessoas.push(pagPessoa);
       }
 
-      const cobId = `cob_imp_${lin.id}`;
-      const parId = `par_imp_${lin.id}`;
-      const pagId = `pag_imp_${lin.id}`;
+      const cobId = nextId('cob');
+      const parId = nextId('par');
+      const pagId = nextId('pag');
 
       nextCobrancas.push({
         id: cobId,
@@ -985,7 +567,7 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
         origemImportacaoLoteId: lote.id,
       });
       nextEvConf.push({
-        id: `evc_imp_${lin.id}`,
+        id: nextId('evc'),
         pagamentoId: pagId,
         sequenciaEvento: 1,
         estadoAnterior: null,
@@ -996,7 +578,7 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
         origemConfirmacao: `Importado do lote ${lote.id} — aguardando revisão e confirmação do profissional`,
       });
       nextAloc.push({
-        id: `alo_imp_${lin.id}`,
+        id: nextId('alo'),
         pagamentoId: pagId,
         parcelaId: parId,
         valorAlocado: lin.valorBruto!,
@@ -1038,7 +620,9 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
 
   const registrarExportacaoFiscalDemo: DemoContextValue['registrarExportacaoFiscalDemo'] =
     (periodo, arquivoNome) => {
-      const loteId = `exp_fisc_${Date.now().toString(36)}`;
+      const existingIds = collectExistingEntityIds(state);
+      const loteId = defaultEntityIdGenerator.next('exp', existingIds);
+      existingIds.add(loteId);
       const pagamentosPeriodo = state.pagamentos.filter((p) =>
         periodo === 'acumulado' ? true : p.dataEfetiva.startsWith(periodo)
       );
@@ -1055,14 +639,18 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
             estadoFiscalDemo: 'arquivo_demo_gerado',
             criadoEm: new Date().toISOString(),
             arquivoNome,
-            itens: pagamentosPeriodo.map((p, idx) => ({
-              id: `expi_f_${idx}_${loteId}`,
-              loteId,
-              entidadeTipo: 'pagamento',
-              entidadeId: p.id,
-              resultadoItem: 'incluido',
-              erros: [],
-            })),
+            itens: pagamentosPeriodo.map((p) => {
+              const itemId = defaultEntityIdGenerator.next('expi', existingIds);
+              existingIds.add(itemId);
+              return {
+                id: itemId,
+                loteId,
+                entidadeTipo: 'pagamento',
+                entidadeId: p.id,
+                resultadoItem: 'incluido',
+                erros: [],
+              };
+            }),
           },
         ],
       }));
@@ -1079,9 +667,10 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
         (p) => p.chavePerfil === base.chavePerfil
       );
       const maxVersao = Math.max(...mesmaChave.map((p) => p.versao));
+      const existingIds = collectExistingEntityIds(state);
       const novaVersao: PerfilContabilVersionado = {
         ...base,
-        id: `perf_${base.chavePerfil}_v${maxVersao + 1}_${Date.now().toString(36)}`,
+        id: defaultEntityIdGenerator.next('perf', existingIds),
         versao: maxVersao + 1,
         criadoEm: new Date().toISOString(),
         planoContasReceita: patch.planoContasReceita ?? base.planoContasReceita,
@@ -1106,7 +695,9 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
   ) => {
     const perfil = state.perfisContabeis.find((p) => p.id === perfilId);
     if (!perfil) return;
-    const loteId = `exp_cont_${Date.now().toString(36)}`;
+    const existingIds = collectExistingEntityIds(state);
+    const loteId = defaultEntityIdGenerator.next('exp', existingIds);
+    existingIds.add(loteId);
     const pagamentosPeriodo = state.pagamentos.filter((p) =>
       periodo === 'acumulado' ? true : p.dataEfetiva.startsWith(periodo)
     );
@@ -1126,14 +717,18 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
           estadoContabil: 'arquivo_gerado',
           criadoEm: new Date().toISOString(),
           arquivoNome,
-          itens: pagamentosPeriodo.map((p, idx) => ({
-            id: `expi_c_${idx}_${loteId}`,
-            loteId,
-            entidadeTipo: 'pagamento',
-            entidadeId: p.id,
-            resultadoItem: 'incluido',
-            erros: [],
-          })),
+          itens: pagamentosPeriodo.map((p) => {
+            const itemId = defaultEntityIdGenerator.next('expi', existingIds);
+            existingIds.add(itemId);
+            return {
+              id: itemId,
+              loteId,
+              entidadeTipo: 'pagamento',
+              entidadeId: p.id,
+              resultadoItem: 'incluido',
+              erros: [],
+            };
+          }),
         },
       ],
     }));
@@ -1160,6 +755,7 @@ export function DemoProvider({ children }: { children: React.ReactNode }) {
     <DemoContext.Provider
       value={{
         state,
+        storageStatus,
         periodoSelecionado,
         setPeriodoSelecionado,
         toast,

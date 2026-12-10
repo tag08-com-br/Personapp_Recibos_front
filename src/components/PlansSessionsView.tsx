@@ -104,7 +104,7 @@ export function PlansSessionsView({
         : meioInput === 'cartao_credito' || meioInput === 'cartao_debito'
           ? 'transacao_capturada'
           : 'confirmado_por_evidencia';
-    registrarPagamentoEmParcela({
+    const result = registrarPagamentoEmParcela({
       parcelaId,
       pagadorPessoaId,
       valorBruto: val,
@@ -113,7 +113,9 @@ export function PlansSessionsView({
       nivelConfirmacao: nivel,
       evidenciaRef: evidenciaInput.trim() || undefined,
     });
-    setPayingParcelaId(null);
+    if (result.ok) {
+      setPayingParcelaId(null);
+    }
   };
 
   return (
