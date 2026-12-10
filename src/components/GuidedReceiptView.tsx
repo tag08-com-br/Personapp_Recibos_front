@@ -21,6 +21,7 @@ import {
   getConfirmacaoLabel,
   getMeioLabel,
   getParcelaSaldo,
+  normalizePositiveMonetaryValue,
 } from '../domain/engines';
 import {
   getDefaultAdquirente,
@@ -320,14 +321,16 @@ export function GuidedReceiptView({
   const bloqueioNaoPago =
     !pagamentoJaConfirmado && state.emissor.elegivelReceitaSaude;
 
+  const valorMoneyCheck = normalizePositiveMonetaryValue(valorBrutoNum);
   const valorExcedeParcela = Boolean(
     parcelaSelecionadaInfo &&
-      valorBrutoNum > parcelaSelecionadaInfo.saldo.saldoRestante + 0.001
+      valorMoneyCheck.ok &&
+      valorMoneyCheck.cents > parcelaSelecionadaInfo.saldo.saldoRestanteCents
   );
 
   const step3Valid =
     pagamentoJaConfirmado &&
-    valorBrutoNum > 0 &&
+    valorMoneyCheck.ok &&
     Boolean(dataPagamento) &&
     !valorExcedeParcela &&
     (!isCartao || Boolean(adquirenteAtual));

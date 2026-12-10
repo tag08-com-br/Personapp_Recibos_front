@@ -9,6 +9,59 @@ import type {
   PerfilContabilVersionado,
 } from './types';
 
+/**
+ * Política única de normalização e precisão monetária em centavos inteiros (REC-F1-COR-01.1):
+ * - Arredondamento half-up para centavos inteiros (2 casas decimais).
+ * - Comparações sempre em centavos inteiros (zero tolerância flutuante).
+ * - Valores efetivos inferiores a R$ 0,01 (1 centavo) são rejeitados.
+ */
+export function toCents(value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return Number.NaN;
+  const sign = value < 0 ? -1 : 1;
+  const absScaled = Number((Math.abs(value) * 100).toFixed(8));
+  return sign * Math.floor(absScaled + 0.5);
+}
+
+export function fromCents(cents: number): number {
+  if (typeof cents !== 'number' || !Number.isFinite(cents)) return Number.NaN;
+  return Number((Math.trunc(cents) / 100).toFixed(2));
+}
+
+export function normalizeMonetaryValue(value: number): number {
+  const cents = toCents(value);
+  return Number.isNaN(cents) ? Number.NaN : fromCents(cents);
+}
+
+export function normalizePositiveMonetaryValue(
+  value: number
+): { ok: true; cents: number; value: number } | { ok: false; message: string } {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return {
+      ok: false,
+      message: 'O valor do pagamento deve ser um número válido e finito.',
+    };
+  }
+  if (value <= 0) {
+    return {
+      ok: false,
+      message: 'O valor do pagamento deve ser igual ou superior a R$ 0,01.',
+    };
+  }
+  const cents = toCents(value);
+  if (!Number.isFinite(cents) || cents < 1) {
+    return {
+      ok: false,
+      message:
+        'O valor efetivo do pagamento após arredondamento deve ser igual ou superior a R$ 0,01.',
+    };
+  }
+  return {
+    ok: true,
+    cents,
+    value: fromCents(cents),
+  };
+}
+
 export function formatBRL(value: number): string {
   return new Intl.NumberFormat('pt-BR', {
     style: 'currency',
@@ -113,20 +166,25 @@ export function getParcelaSaldo(state: DemoState, parcela: Parcela) {
   const alocacoesAtivas = state.alocacoes.filter(
     (a) => a.parcelaId === parcela.id && a.estadoAlocacao === 'ativa'
   );
-  const totalAlocadoConfirmado = alocacoesAtivas.reduce((acc, a) => {
+  const valorPrevistoCents = Math.max(0, toCents(parcela.valorPrevisto));
+  const totalAlocadoConfirmadoCents = alocacoesAtivas.reduce((acc, a) => {
     const conf = getConfirmacaoPagamento(state, a.pagamentoId).estado;
-    return conf !== 'nao_confirmado' ? acc + a.valorAlocado : acc;
+    return conf !== 'nao_confirmado'
+      ? acc + Math.max(0, toCents(a.valorAlocado))
+      : acc;
   }, 0);
-  const saldoRestante = Math.max(
+  const saldoRestanteCents = Math.max(
     0,
-    Number((parcela.valorPrevisto - totalAlocadoConfirmado).toFixed(2))
+    valorPrevistoCents - totalAlocadoConfirmadoCents
   );
   return {
     alocacoesAtivas,
-    totalAlocadoConfirmado,
-    saldoRestante,
-    quitada: saldoRestante <= 0.001,
-    parcial: totalAlocadoConfirmado > 0 && saldoRestante > 0.001,
+    totalAlocadoConfirmadoCents,
+    saldoRestanteCents,
+    totalAlocadoConfirmado: fromCents(totalAlocadoConfirmadoCents),
+    saldoRestante: fromCents(saldoRestanteCents),
+    quitada: saldoRestanteCents === 0,
+    parcial: totalAlocadoConfirmadoCents > 0 && saldoRestanteCents > 0,
   };
 }
 

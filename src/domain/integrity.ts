@@ -4,7 +4,13 @@ import {
   isSameNormalizedCpf,
   validateCpf,
 } from './cpf';
-import { getConfirmacaoPagamento, getParcelaSaldo } from './engines';
+import {
+  fromCents,
+  getConfirmacaoPagamento,
+  getParcelaSaldo,
+  normalizePositiveMonetaryValue,
+  toCents,
+} from './engines';
 import {
   collectExistingEntityIds,
   defaultEntityIdGenerator,
@@ -97,8 +103,6 @@ export interface DomainExecutionOptions {
   allowKnownDemoSyntheticCpf?: boolean;
 }
 
-const CURRENCY_EPSILON = 0.001;
-
 /**
  * Origem canônica única do nome do profissional responsável (RSK-05).
  * Nunca retorna literal fixo no código.
@@ -172,7 +176,7 @@ export function validateParcelaForBeneficiario(
   }
 
   const saldo = getParcelaSaldo(state, parcela);
-  if (saldo.quitada || saldo.saldoRestante <= CURRENCY_EPSILON) {
+  if (saldo.quitada || saldo.saldoRestanteCents <= 0) {
     return {
       ok: false,
       code: 'PARCELA_QUITADA',
@@ -194,16 +198,18 @@ export function executeCriarReciboGuiado(
   input: CriarReciboGuiadoInput,
   options: DomainExecutionOptions = {}
 ): DomainResult<Documento> {
-  // 1. Valor bruto estritamente positivo e finito (AUD-A01)
-  if (!Number.isFinite(input.valorBruto) || input.valorBruto <= 0) {
+  // 1. Normalização monetária em centavos antes de qualquer validação ou persistência (REC-F1-COR-01.1)
+  const moneyCheck = normalizePositiveMonetaryValue(input.valorBruto);
+  if (!moneyCheck.ok) {
     return {
       ok: false,
       code: 'VALOR_INVALIDO',
-      message: 'O valor bruto do pagamento deve ser maior que R$ 0,00.',
+      message: moneyCheck.message,
     };
   }
 
-  const valorBruto = Number(input.valorBruto.toFixed(2));
+  const valorBruto = moneyCheck.value;
+  const valorBrutoCents = moneyCheck.cents;
   const idGen = options.idGenerator ?? defaultEntityIdGenerator;
   const nowIso = options.nowIso ?? new Date().toISOString();
   const allowKnownDemoSynthetic = options.allowKnownDemoSyntheticCpf ?? false;
@@ -380,7 +386,7 @@ export function executeCriarReciboGuiado(
       return parcelaCheck;
     }
 
-    if (valorBruto > parcelaCheck.saldo.saldoRestante + CURRENCY_EPSILON) {
+    if (valorBrutoCents > parcelaCheck.saldo.saldoRestanteCents) {
       return {
         ok: false,
         code: 'SUPERALOCACAO_PARCELA',
@@ -519,14 +525,14 @@ export function executeCriarReciboGuiado(
         : (input.parcelasCartao ?? 1) > 1
           ? adquirente.taxaCreditoParceladoPct
           : adquirente.taxaCreditoAvistaPct;
-    const valorTaxa = Number(((valorBruto * pctTaxa) / 100).toFixed(2));
-    const valorAntec = input.antecipado
-      ? Number(
-          ((valorBruto * adquirente.taxaAntecipacaoMensalPct) / 100).toFixed(2)
-        )
+    const taxaCents = toCents((valorBruto * pctTaxa) / 100);
+    const antecCents = input.antecipado
+      ? toCents((valorBruto * adquirente.taxaAntecipacaoMensalPct) / 100)
       : 0;
-    const liquidoPrevisto = Number(
-      (valorBruto - valorTaxa - valorAntec).toFixed(2)
+    const valorTaxa = fromCents(taxaCents);
+    const valorAntec = fromCents(antecCents);
+    const liquidoPrevisto = fromCents(
+      Math.max(0, valorBrutoCents - taxaCents - antecCents)
     );
 
     const baseDate = new Date(`${input.dataPagamento}T12:00:00`);
@@ -643,15 +649,17 @@ export function executeRegistrarPagamentoEmParcela(
   input: RegistrarPagamentoEmParcelaInput,
   options: DomainExecutionOptions = {}
 ): DomainResult<Pagamento> {
-  if (!Number.isFinite(input.valorBruto) || input.valorBruto <= 0) {
+  const moneyCheck = normalizePositiveMonetaryValue(input.valorBruto);
+  if (!moneyCheck.ok) {
     return {
       ok: false,
       code: 'VALOR_INVALIDO',
-      message: 'O valor do pagamento deve ser maior que R$ 0,00.',
+      message: moneyCheck.message,
     };
   }
 
-  const valorBruto = Number(input.valorBruto.toFixed(2));
+  const valorBruto = moneyCheck.value;
+  const valorBrutoCents = moneyCheck.cents;
   const parcela = state.parcelas.find((p) => p.id === input.parcelaId);
   if (!parcela) {
     return {
@@ -684,7 +692,7 @@ export function executeRegistrarPagamentoEmParcela(
   }
 
   const saldoInfo = getParcelaSaldo(state, parcela);
-  if (saldoInfo.quitada || saldoInfo.saldoRestante <= CURRENCY_EPSILON) {
+  if (saldoInfo.quitada || saldoInfo.saldoRestanteCents <= 0) {
     return {
       ok: false,
       code: 'PARCELA_QUITADA',
@@ -692,11 +700,11 @@ export function executeRegistrarPagamentoEmParcela(
     };
   }
 
-  if (valorBruto > saldoInfo.saldoRestante + CURRENCY_EPSILON) {
+  if (valorBrutoCents > saldoInfo.saldoRestanteCents) {
     return {
       ok: false,
       code: 'SUPERALOCACAO_PARCELA',
-      message: `Valor deve ser maior que R$ 0,00 e não exceder o saldo restante da parcela (R$ ${saldoInfo.saldoRestante.toFixed(2)}).`,
+      message: `Valor deve ser igual ou superior a R$ 0,01 e não exceder o saldo restante da parcela (R$ ${saldoInfo.saldoRestante.toFixed(2)}).`,
     };
   }
 
@@ -780,7 +788,7 @@ export function executeRegistrarPagamentoEmParcela(
             id: liqId,
             pagamentoId,
             dataPrevista: '2027-01-10',
-            valorPrevisto: Number((valorBruto * 0.9651).toFixed(2)),
+            valorPrevisto: fromCents(toCents(valorBruto * 0.9651)),
             estadoLiquidacao: 'liquidacao_futura_programada',
             estadoConciliacao: 'pendente',
           }
