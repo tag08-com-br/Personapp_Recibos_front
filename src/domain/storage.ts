@@ -1,4 +1,7 @@
-import { normalizePositiveMonetaryValue } from './engines';
+import {
+  sortConfirmacaoEventos,
+  validatePersistedMonetaryValue,
+} from './engines';
 import { computeMaxAuxiliarySequenceByYear } from './ids';
 import { createInitialDemoState, DEMO_STORAGE_KEY } from './seed';
 import type {
@@ -10,6 +13,7 @@ import type {
   EstadoLiquidacao,
   EstadoSessao,
   EstadoSolicitacaoPaciente,
+  EventoConfirmacaoPagamento,
   LiquidacaoFinanceira,
   MeioPagamento,
   NaturezaEventoFinanceiro,
@@ -300,7 +304,7 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
     adquirenteIds.add(item.id);
   }
 
-  // 8. Serviços
+  // 8. Serviços (valorPadrao pode ser 0, mas deve estar normalizado em centavos)
   const servicoIds = new Set<string>();
   for (const item of candidate.servicos as unknown[]) {
     if (
@@ -310,14 +314,14 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
       item.contaId !== contaId ||
       !isNonEmptyString(item.titulo) ||
       !isNonEmptyString(item.descricaoAdministrativa) ||
-      !isFiniteNonNegative(item.valorPadrao)
+      !validatePersistedMonetaryValue(item.valorPadrao, { allowZero: true }).ok
     ) {
       return false;
     }
     servicoIds.add(item.id);
   }
 
-  // 9. Planos
+  // 9. Planos (valorContratado positivo e já normalizado em centavos)
   const planoIds = new Set<string>();
   for (const item of candidate.planos as unknown[]) {
     if (
@@ -333,7 +337,7 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
       !pessoaIds.has(item.pagadorHabitualPessoaId) ||
       !isNonEmptyString(item.titulo) ||
       !isPositiveInteger(item.quantidadeContratada) ||
-      !normalizePositiveMonetaryValue(item.valorContratado as number).ok
+      !validatePersistedMonetaryValue(item.valorContratado, { allowZero: false }).ok
     ) {
       return false;
     }
@@ -381,7 +385,7 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
       !isNonEmptyString(item.pagadorPrevistoPessoaId) ||
       !pessoaIds.has(item.pagadorPrevistoPessoaId) ||
       !isNonEmptyString(item.descricao) ||
-      !normalizePositiveMonetaryValue(item.valorContratado as number).ok ||
+      !validatePersistedMonetaryValue(item.valorContratado, { allowZero: false }).ok ||
       !isNonEmptyString(item.criadaEm)
     ) {
       return false;
@@ -395,8 +399,9 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
     cobrancaMap.set(item.id, item as unknown as Cobranca);
   }
 
-  // 12. Parcelas
+  // 12. Parcelas (registra valorPrevisto em centavos exatos para validação agregada)
   const parcelaMap = new Map<string, Parcela>();
+  const parcelaValorPrevistoCents = new Map<string, number>();
   for (const item of candidate.parcelas as unknown[]) {
     if (
       !isPlainObject(item) ||
@@ -407,16 +412,23 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
       !isPositiveInteger(item.numero) ||
       !isPositiveInteger(item.totalParcelas) ||
       item.numero > item.totalParcelas ||
-      !isNonEmptyString(item.vencimento) ||
-      !normalizePositiveMonetaryValue(item.valorPrevisto as number).ok
+      !isNonEmptyString(item.vencimento)
     ) {
       return false;
     }
+    const valorPrevistoCheck = validatePersistedMonetaryValue(item.valorPrevisto, {
+      allowZero: false,
+    });
+    if (!valorPrevistoCheck.ok) {
+      return false;
+    }
     parcelaMap.set(item.id, item as unknown as Parcela);
+    parcelaValorPrevistoCents.set(item.id, valorPrevistoCheck.cents);
   }
 
-  // 13. Pagamentos
+  // 13. Pagamentos (registra valorBruto em centavos exatos para validação agregada)
   const pagamentoMap = new Map<string, Pagamento>();
+  const pagamentoValorBrutoCents = new Map<string, number>();
   for (const item of candidate.pagamentos as unknown[]) {
     if (
       !isPlainObject(item) ||
@@ -426,9 +438,14 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
       !isNonEmptyString(item.pagadorPessoaId) ||
       !pessoaIds.has(item.pagadorPessoaId) ||
       !isNonEmptyString(item.dataEfetiva) ||
-      !normalizePositiveMonetaryValue(item.valorBruto as number).ok ||
       !VALID_MEIOS.has(item.meioPagamento as MeioPagamento)
     ) {
+      return false;
+    }
+    const valorBrutoCheck = validatePersistedMonetaryValue(item.valorBruto, {
+      allowZero: false,
+    });
+    if (!valorBrutoCheck.ok) {
       return false;
     }
     if (
@@ -438,10 +455,12 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
       return false;
     }
     pagamentoMap.set(item.id, item as unknown as Pagamento);
+    pagamentoValorBrutoCents.set(item.id, valorBrutoCheck.cents);
   }
 
-  // 14. Eventos de Confirmação
+  // 14. Eventos de Confirmação + derivação do estado vigente por pagamento pela máquina temporal
   const evConfIds = new Set<string>();
+  const eventosPorPagamento = new Map<string, EventoConfirmacaoPagamento[]>();
   for (const item of candidate.eventosConfirmacao as unknown[]) {
     if (
       !isPlainObject(item) ||
@@ -464,11 +483,38 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
       return false;
     }
     evConfIds.add(item.id);
+    const list = eventosPorPagamento.get(item.pagamentoId) ?? [];
+    list.push(item as unknown as EventoConfirmacaoPagamento);
+    eventosPorPagamento.set(item.pagamentoId, list);
   }
 
-  // 15. Alocações (também indexa beneficiários ativos por pagamento para checagem de consistência com Documentos)
+  const estadoConfirmacaoVigentePorPagamento = new Map<
+    string,
+    EstadoConfirmacaoPagamento
+  >();
+  for (const pagId of pagamentoMap.keys()) {
+    const evs = eventosPorPagamento.get(pagId);
+    if (!evs || evs.length === 0) {
+      estadoConfirmacaoVigentePorPagamento.set(pagId, 'nao_confirmado');
+    } else {
+      const ordenados = sortConfirmacaoEventos(evs);
+      estadoConfirmacaoVigentePorPagamento.set(
+        pagId,
+        ordenados[ordenados.length - 1].novoEstado
+      );
+    }
+  }
+
+  // 15. Alocações + integridade agregada (REC-F1-COR-01.2 — Correção A):
+  //   A) Soma de alocações ativas por pagamento <= pagamento.valorBruto (em centavos)
+  //   B) Soma de alocações ativas de pagamentos confirmados por parcela <= parcela.valorPrevisto (em centavos)
+  //   C) Um pagamento não pode possuir alocações ativas para beneficiários distintos
+  //   D) Alocações canceladas e pagamentos não confirmados respeitam estritamente suas exclusões
   const alocacaoIds = new Set<string>();
-  const beneficiariosAtivosPorPagamento = new Map<string, Set<string>>();
+  const somaAtivaPorPagamentoCents = new Map<string, number>();
+  const somaConfirmadaPorParcelaCents = new Map<string, number>();
+  const beneficiarioAtivoPorPagamento = new Map<string, string>();
+
   for (const item of candidate.alocacoes as unknown[]) {
     if (
       !isPlainObject(item) ||
@@ -478,25 +524,58 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
       !pagamentoMap.has(item.pagamentoId) ||
       !isNonEmptyString(item.parcelaId) ||
       !parcelaMap.has(item.parcelaId) ||
-      !normalizePositiveMonetaryValue(item.valorAlocado as number).ok ||
       !isNonEmptyString(item.dataAlocacao) ||
       (item.estadoAlocacao !== 'ativa' && item.estadoAlocacao !== 'cancelada')
     ) {
       return false;
     }
+
+    const valorAlocadoCheck = validatePersistedMonetaryValue(item.valorAlocado, {
+      allowZero: false,
+    });
+    if (!valorAlocadoCheck.ok) {
+      return false;
+    }
     alocacaoIds.add(item.id);
 
     if (item.estadoAlocacao === 'ativa') {
+      const alocCents = valorAlocadoCheck.cents;
+
+      // A. Limite agregado por pagamento (alocações ativas)
+      const prevPagSum = somaAtivaPorPagamentoCents.get(item.pagamentoId) ?? 0;
+      const nextPagSum = prevPagSum + alocCents;
+      const pagBrutoCents = pagamentoValorBrutoCents.get(item.pagamentoId)!;
+      if (!Number.isSafeInteger(nextPagSum) || nextPagSum > pagBrutoCents) {
+        return false;
+      }
+      somaAtivaPorPagamentoCents.set(item.pagamentoId, nextPagSum);
+
+      // B. Limite agregado por parcela (alocações ativas de pagamentos efetivamente confirmados)
+      const estadoConf =
+        estadoConfirmacaoVigentePorPagamento.get(item.pagamentoId) ??
+        'nao_confirmado';
+      if (estadoConf !== 'nao_confirmado') {
+        const prevParSum = somaConfirmadaPorParcelaCents.get(item.parcelaId) ?? 0;
+        const nextParSum = prevParSum + alocCents;
+        const parPrevistoCents = parcelaValorPrevistoCents.get(item.parcelaId)!;
+        if (!Number.isSafeInteger(nextParSum) || nextParSum > parPrevistoCents) {
+          return false;
+        }
+        somaConfirmadaPorParcelaCents.set(item.parcelaId, nextParSum);
+      }
+
+      // C. Beneficiário único entre todas as alocações ativas do mesmo pagamento
       const par = parcelaMap.get(item.parcelaId)!;
       const cob = cobrancaMap.get(par.cobrancaId)!;
-      const set =
-        beneficiariosAtivosPorPagamento.get(item.pagamentoId) ?? new Set<string>();
-      set.add(cob.beneficiarioPessoaId);
-      beneficiariosAtivosPorPagamento.set(item.pagamentoId, set);
+      const existingBen = beneficiarioAtivoPorPagamento.get(item.pagamentoId);
+      if (existingBen !== undefined && existingBen !== cob.beneficiarioPessoaId) {
+        return false;
+      }
+      beneficiarioAtivoPorPagamento.set(item.pagamentoId, cob.beneficiarioPessoaId);
     }
   }
 
-  // 16. Liquidações
+  // 16. Liquidações (valores >= 0 e normalizados em centavos)
   const liquidacaoMap = new Map<string, LiquidacaoFinanceira>();
   for (const item of candidate.liquidacoes as unknown[]) {
     if (
@@ -506,7 +585,7 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
       !isNonEmptyString(item.pagamentoId) ||
       !pagamentoMap.has(item.pagamentoId) ||
       !isNonEmptyString(item.dataPrevista) ||
-      !isFiniteNonNegative(item.valorPrevisto) ||
+      !validatePersistedMonetaryValue(item.valorPrevisto, { allowZero: true }).ok ||
       !VALID_ESTADOS_LIQUIDACAO.has(item.estadoLiquidacao as EstadoLiquidacao) ||
       !VALID_ESTADOS_CONCILIACAO.has(item.estadoConciliacao as EstadoConciliacao)
     ) {
@@ -514,14 +593,16 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
     }
     if (
       item.valorEfetivamenteLiquidado !== undefined &&
-      !isFiniteNonNegative(item.valorEfetivamenteLiquidado)
+      !validatePersistedMonetaryValue(item.valorEfetivamenteLiquidado, {
+        allowZero: true,
+      }).ok
     ) {
       return false;
     }
     liquidacaoMap.set(item.id, item as unknown as LiquidacaoFinanceira);
   }
 
-  // 17. Eventos Financeiros
+  // 17. Eventos Financeiros (estornos/chargebacks/recuperações exigem > 0; taxas/ajustes aceitam >= 0; sempre normalizados em centavos)
   const evFinIds = new Set<string>();
   for (const item of candidate.eventosFinanceiros as unknown[]) {
     if (
@@ -534,7 +615,6 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
         item.natureza as NaturezaEventoFinanceiro
       ) ||
       (item.direcao !== 'debito' && item.direcao !== 'credito') ||
-      !isFiniteNonNegative(item.valor) ||
       !isNonEmptyString(item.dataEfetiva) ||
       (item.estado !== 'estimado' &&
         item.estado !== 'efetivado' &&
@@ -542,6 +622,15 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
       !isNonEmptyString(item.referencia) ||
       !isNonEmptyString(item.origem) ||
       typeof item.conciliado !== 'boolean'
+    ) {
+      return false;
+    }
+    const allowZeroEvento =
+      item.natureza !== 'estorno' &&
+      item.natureza !== 'chargeback' &&
+      item.natureza !== 'recuperacao_chargeback';
+    if (
+      !validatePersistedMonetaryValue(item.valor, { allowZero: allowZeroEvento }).ok
     ) {
       return false;
     }
@@ -575,7 +664,7 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
       !pessoaIds.has(item.pagadorPessoaId) ||
       !isNonEmptyString(item.pagamentoId) ||
       !pagamentoMap.has(item.pagamentoId) ||
-      !normalizePositiveMonetaryValue(item.valorBruto as number).ok ||
+      !validatePersistedMonetaryValue(item.valorBruto, { allowZero: false }).ok ||
       !VALID_MEIOS.has(item.meioPagamento as MeioPagamento) ||
       !isNonEmptyString(item.descricaoServico) ||
       !isNonEmptyString(item.dataPrestacao) ||
@@ -600,8 +689,8 @@ export function validateDemoStateStructure(candidate: unknown): candidate is Dem
     if (pag.pagadorPessoaId !== item.pagadorPessoaId) {
       return false;
     }
-    const bensAtivos = beneficiariosAtivosPorPagamento.get(item.pagamentoId);
-    if (bensAtivos && bensAtivos.size > 0 && !bensAtivos.has(item.beneficiarioPessoaId)) {
+    const benAtivo = beneficiarioAtivoPorPagamento.get(item.pagamentoId);
+    if (benAtivo !== undefined && benAtivo !== item.beneficiarioPessoaId) {
       return false;
     }
 

@@ -10,26 +10,47 @@ import type {
 } from './types';
 
 /**
- * Política única de normalização e precisão monetária em centavos inteiros (REC-F1-COR-01.1):
+ * Política única de normalização e precisão monetária em centavos inteiros
+ * (REC-F1-COR-01.1 / REC-F1-COR-01.2):
  * - Arredondamento half-up para centavos inteiros (2 casas decimais).
- * - Comparações sempre em centavos inteiros (zero tolerância flutuante).
- * - Valores efetivos inferiores a R$ 0,01 (1 centavo) são rejeitados.
+ * - Comparações sempre em centavos inteiros seguros (`Number.isSafeInteger`).
+ * - Valores cujo resultado em centavos ultrapasse `Number.MAX_SAFE_INTEGER`
+ *   são rejeitados explicitamente (retornam `NaN`).
+ * - Valores efetivos de entrada inferiores a R$ 0,01 (1 centavo) são rejeitados.
  */
+export const MAX_SAFE_CENTS = Number.MAX_SAFE_INTEGER;
+
 export function toCents(value: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return Number.NaN;
-  const sign = value < 0 ? -1 : 1;
-  const absScaled = Number((Math.abs(value) * 100).toFixed(8));
-  return sign * Math.floor(absScaled + 0.5);
+  const abs = Math.abs(value);
+  if (abs > MAX_SAFE_CENTS / 100) return Number.NaN;
+
+  const scaled = abs * 100;
+  if (!Number.isFinite(scaled) || scaled > MAX_SAFE_CENTS) {
+    return Number.NaN;
+  }
+
+  // Para valores inteiros já exatos (incluindo >= 2^52), evitar +0.5 que
+  // causaria arredondamento round-to-even para fora do inteiro exato.
+  const absCents = Number.isInteger(scaled)
+    ? scaled
+    : Math.floor(Number(scaled.toFixed(8)) + 0.5);
+
+  if (!Number.isSafeInteger(absCents)) return Number.NaN;
+  if (absCents === 0) return 0;
+  return value < 0 ? -absCents : absCents;
 }
 
 export function fromCents(cents: number): number {
-  if (typeof cents !== 'number' || !Number.isFinite(cents)) return Number.NaN;
-  return Number((Math.trunc(cents) / 100).toFixed(2));
+  if (typeof cents !== 'number' || !Number.isSafeInteger(cents)) {
+    return Number.NaN;
+  }
+  return Number((cents / 100).toFixed(2));
 }
 
 export function normalizeMonetaryValue(value: number): number {
   const cents = toCents(value);
-  return Number.isNaN(cents) ? Number.NaN : fromCents(cents);
+  return Number.isSafeInteger(cents) ? fromCents(cents) : Number.NaN;
 }
 
 export function normalizePositiveMonetaryValue(
@@ -48,7 +69,14 @@ export function normalizePositiveMonetaryValue(
     };
   }
   const cents = toCents(value);
-  if (!Number.isFinite(cents) || cents < 1) {
+  if (!Number.isSafeInteger(cents)) {
+    return {
+      ok: false,
+      message:
+        'O valor informado excede a precisão segura de cálculo em centavos.',
+    };
+  }
+  if (cents < 1) {
     return {
       ok: false,
       message:
@@ -60,6 +88,63 @@ export function normalizePositiveMonetaryValue(
     cents,
     value: fromCents(cents),
   };
+}
+
+export interface PersistedMonetaryCheckOptions {
+  allowZero?: boolean;
+}
+
+export type PersistedMonetaryCheckResult =
+  | { ok: true; cents: number; value: number }
+  | {
+      ok: false;
+      reason:
+        | 'not_finite'
+        | 'out_of_safe_range'
+        | 'not_allowed_sign'
+        | 'not_normalized';
+    };
+
+/**
+ * Validador específico para valores monetários JÁ PERSISTIDOS (REC-F1-COR-01.2 — Correção B).
+ *
+ * Não aplica arredondamento silencioso: exige que o número armazenado seja finito,
+ * dentro da precisão segura de centavos inteiros, compatível com a regra de sinal
+ * da entidade e já normalizado exatamente para centavos (`fromCents(cents) === value`).
+ */
+export function validatePersistedMonetaryValue(
+  value: unknown,
+  options: PersistedMonetaryCheckOptions = {}
+): PersistedMonetaryCheckResult {
+  const allowZero = options.allowZero ?? false;
+
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return { ok: false, reason: 'not_finite' };
+  }
+
+  if (Object.is(value, -0)) {
+    return { ok: false, reason: 'not_normalized' };
+  }
+
+  const cents = toCents(value);
+  if (!Number.isSafeInteger(cents)) {
+    return { ok: false, reason: 'out_of_safe_range' };
+  }
+
+  if (allowZero ? value < 0 : value <= 0) {
+    return { ok: false, reason: 'not_allowed_sign' };
+  }
+
+  const normalized = fromCents(cents);
+  if (!Number.isFinite(normalized) || normalized !== value) {
+    return { ok: false, reason: 'not_normalized' };
+  }
+
+  if (allowZero ? cents < 0 : cents < 1) {
+    return { ok: false, reason: 'not_allowed_sign' };
+  }
+
+  return { ok: true, cents, value: normalized };
 }
 
 export function formatBRL(value: number): string {
@@ -166,12 +251,18 @@ export function getParcelaSaldo(state: DemoState, parcela: Parcela) {
   const alocacoesAtivas = state.alocacoes.filter(
     (a) => a.parcelaId === parcela.id && a.estadoAlocacao === 'ativa'
   );
-  const valorPrevistoCents = Math.max(0, toCents(parcela.valorPrevisto));
+  const rawPrevistoCents = toCents(parcela.valorPrevisto);
+  const valorPrevistoCents = Number.isSafeInteger(rawPrevistoCents)
+    ? Math.max(0, rawPrevistoCents)
+    : 0;
   const totalAlocadoConfirmadoCents = alocacoesAtivas.reduce((acc, a) => {
     const conf = getConfirmacaoPagamento(state, a.pagamentoId).estado;
-    return conf !== 'nao_confirmado'
-      ? acc + Math.max(0, toCents(a.valorAlocado))
-      : acc;
+    if (conf === 'nao_confirmado') return acc;
+    const rawAlocCents = toCents(a.valorAlocado);
+    const safeAlocCents = Number.isSafeInteger(rawAlocCents)
+      ? Math.max(0, rawAlocCents)
+      : 0;
+    return acc + safeAlocCents;
   }, 0);
   const saldoRestanteCents = Math.max(
     0,
